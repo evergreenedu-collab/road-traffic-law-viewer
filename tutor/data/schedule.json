@@ -843,5 +843,10 @@
     ],
     "topic_id": "aptitude_renewal",
     "type": "sub_laws"
+  },
+  "2026-12-02": {
+    "article": "69",
+    "group": "road",
+    "type": "article"
   }
 }
