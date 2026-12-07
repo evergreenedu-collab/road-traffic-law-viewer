@@ -870,5 +870,17 @@
     "article": "164",
     "group": "road",
     "type": "article"
+  },
+  "2026-12-08": {
+    "article": "54",
+    "group": "road",
+    "subs": [
+      {
+        "법령유형": "시행령",
+        "조키": "32"
+      }
+    ],
+    "topic_id": "accident_measures",
+    "type": "sub_laws"
   }
 }
