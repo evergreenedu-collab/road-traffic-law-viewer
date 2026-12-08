@@ -882,5 +882,10 @@
     ],
     "topic_id": "accident_measures",
     "type": "sub_laws"
+  },
+  "2026-12-09": {
+    "article": "26",
+    "group": "road",
+    "type": "article"
   }
 }
