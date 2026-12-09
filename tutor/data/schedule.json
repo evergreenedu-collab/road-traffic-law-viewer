@@ -887,5 +887,10 @@
     "article": "26",
     "group": "road",
     "type": "article"
+  },
+  "2026-12-10": {
+    "article": "3",
+    "group": "tlspc",
+    "type": "article"
   }
 }
