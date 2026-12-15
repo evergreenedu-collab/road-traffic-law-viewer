@@ -928,5 +928,10 @@
     ],
     "topic_id": "school_bus",
     "type": "sub_laws"
+  },
+  "2026-12-16": {
+    "article": "15",
+    "group": "road",
+    "type": "article"
   }
 }
