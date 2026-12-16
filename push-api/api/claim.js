@@ -11,14 +11,9 @@
 // ⚠️ 호출자(GitHub) fail-safe: 응답이 명시적으로 {send:false}일 때만 발송 스킵.
 //    그 외(오류·5xx·네트워크 실패)는 발송 진행 — "오늘은 무조건 발송"(누락 < 중복) 정책.
 
-import { Redis } from '@upstash/redis';
+import { redis } from '../lib/upstash.js';
 
 export const config = { runtime: 'edge' };
-
-const redis = new Redis({
-  url: process.env.KV_REST_API_URL,
-  token: process.env.KV_REST_API_TOKEN,
-});
 
 const LOCK_TTL = 7200;     // 2h — 발송 진행 중 잠금 (실패 시 자동 해제 후 재시도 가능)
 const SENT_TTL = 129600;   // 36h — 그날 발송 완료 표식
