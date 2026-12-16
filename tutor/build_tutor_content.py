@@ -160,6 +160,34 @@ GEMINI_FALLBACK_MODEL = os.getenv('GEMINI_FALLBACK_MODEL', 'gemini-2.5-flash').s
 GEMINI_URL = ('https://generativelanguage.googleapis.com/v1beta/'
               'models/{model}:generateContent?key={key}')
 GEMINI_TIMEOUT = 60
+# 2026-12-16: 실행 전체 시간 예산(--time-budget). GitHub job timeout(강제 취소 → 커밋·Issue 단계까지
+# 증발)에 걸리기 전에 스스로 멈추기 위한 마감 시각(monotonic). None이면 무제한.
+_DEADLINE = None
+
+
+def _remaining_budget():
+    if _DEADLINE is None:
+        return None
+    return _DEADLINE - time.monotonic()
+
+
+def _wait_within_budget(wait, reason, attempt, max_retries):
+    """재시도 대기 — 남은 예산이 대기+최소 호출 시간보다 적으면 False(재시도 포기)."""
+    remaining = _remaining_budget()
+    if remaining is not None and wait + 10 > remaining:
+        print(f"    ⏱️ 시간 예산 부족({remaining:.0f}초) — {reason} 재시도 포기")
+        return False
+    print(f"    ⏳ {reason} — {wait}초 후 재시도 ({attempt+1}/{max_retries+1})")
+    time.sleep(wait)
+    return True
+
+
+def _looks_like_json(text):
+    try:
+        json.loads(_strip_codeblock(text))
+        return True
+    except (ValueError, TypeError):
+        return False
 
 TEACHING_KEYWORDS = ('교육', '강의', '수강생', '학습', '교통안전', '훈련', '교습', '안전교육', '교육생')
 
@@ -1176,8 +1204,22 @@ def _is_recent_revision(version, art, target_date, days=RECENT_REVISION_DAYS):
 
 # ─── Gemini API ──────────────────────────────────────────────
 
+def _call_fallback_model(prompt, temperature, timeout):
+    """주 모델 소진 시 폴백 모델 호출. 2026-12-16: 12-04·12-08 보류는 폴백 1회(20초)마저 같은
+    장애에 걸린 것 — 재시도 2회(20·60초)로 늘리되 남은 예산이 없으면 호출하지 않는다."""
+    remaining = _remaining_budget()
+    if remaining is not None and remaining < 30:
+        print(f"    ⏱️ 시간 예산 부족({remaining:.0f}초) — 폴백 모델 호출 생략")
+        return None
+    print(f"    🔁 폴백 모델({GEMINI_FALLBACK_MODEL})로 재시도")
+    return call_gemini_api(prompt, temperature, timeout,
+                           max_retries=2, backoff=(20, 60),
+                           model=GEMINI_FALLBACK_MODEL)
+
+
 def call_gemini_api(prompt, temperature=0.2, timeout=GEMINI_TIMEOUT,
-                    max_retries=3, backoff=(20, 60, 120), model=None):
+                    max_retries=3, backoff=(20, 60, 120), model=None,
+                    expect_json=True):
     if not GEMINI_API_KEY:
         return None
     url = GEMINI_URL.format(model=model or GEMINI_MODEL, key=GEMINI_API_KEY)
@@ -1185,9 +1227,15 @@ def call_gemini_api(prompt, temperature=0.2, timeout=GEMINI_TIMEOUT,
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": temperature, "maxOutputTokens": 16384},
     }
+    json_retried = False
     for attempt in range(max_retries + 1):
+        remaining = _remaining_budget()
+        if remaining is not None and remaining < 10:
+            print("    ⏱️ 시간 예산 소진 — Gemini 호출 중단")
+            return None
+        req_timeout = timeout if remaining is None else max(10, min(timeout, int(remaining)))
         try:
-            resp = requests.post(url, json=body, timeout=timeout)
+            resp = requests.post(url, json=body, timeout=req_timeout)
             resp.raise_for_status()
             data = resp.json()
             cands = data.get('candidates', [])
@@ -1200,36 +1248,38 @@ def call_gemini_api(prompt, temperature=0.2, timeout=GEMINI_TIMEOUT,
             parts = first.get('content', {}).get('parts', [])
             if not parts:
                 return None
-            return parts[0].get('text', '').strip()
+            text = parts[0].get('text', '').strip()
+            # 2026-12-16: 과부하 때 HTTP 200으로 '{' 한 글자 같은 불완전 JSON이 와서 폴백까지 무효가 됨
+            # (12-04·12-08 보류). 호출자 파싱 실패 전에 같은 모델로 1회만 재요청.
+            if expect_json and not json_retried and attempt < max_retries and not _looks_like_json(text):
+                json_retried = True
+                print(f"    ⚠️ 응답 JSON 불완전({len(text)}자) — 1회 재요청")
+                time.sleep(5)
+                continue
+            return text
         except requests.HTTPError as e:
             status = e.response.status_code if e.response is not None else 0
             if (status == 429 or 500 <= status < 600) and attempt < max_retries:
                 wait = backoff[min(attempt, len(backoff) - 1)]
-                print(f"    ⏳ status={status} — {wait}초 후 재시도 ({attempt+1}/{max_retries+1})")
-                time.sleep(wait)
-                continue
+                if _wait_within_budget(wait, f"status={status}", attempt, max_retries):
+                    continue
+                return None
             print(f"    ⚠️ Gemini 실패 (status={status})")
             # 폴백은 일시 장애(429·5xx)와 모델명 소멸(404)에만 — 400/401/403은 폴백 무의미 (Codex)
             if (model is None and GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL
                     and (status in (429, 404) or 500 <= status < 600)):
-                print(f"    🔁 폴백 모델({GEMINI_FALLBACK_MODEL})로 1회 재시도")
-                return call_gemini_api(prompt, temperature, timeout,
-                                       max_retries=1, backoff=(20,),
-                                       model=GEMINI_FALLBACK_MODEL)
+                return _call_fallback_model(prompt, temperature, timeout)
             return None
         except requests.RequestException as e:
             # 타임아웃·연결오류 등 네트워크 예외도 재시도 (HTTP 429/5xx와 동일 취급)
             if attempt < max_retries:
                 wait = backoff[min(attempt, len(backoff) - 1)]
-                print(f"    ⏳ 네트워크 오류 {type(e).__name__} — {wait}초 후 재시도 ({attempt+1}/{max_retries+1})")
-                time.sleep(wait)
-                continue
+                if _wait_within_budget(wait, f"네트워크 오류 {type(e).__name__}", attempt, max_retries):
+                    continue
+                return None
             print(f"    ⚠️ 네트워크 오류 (재시도 소진): {type(e).__name__}")
             if model is None and GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-                print(f"    🔁 폴백 모델({GEMINI_FALLBACK_MODEL})로 1회 재시도")
-                return call_gemini_api(prompt, temperature, timeout,
-                                       max_retries=1, backoff=(20,),
-                                       model=GEMINI_FALLBACK_MODEL)
+                return _call_fallback_model(prompt, temperature, timeout)
             return None
         except (KeyError, IndexError, ValueError) as e:
             print(f"    ⚠️ 응답 파싱 실패: {type(e).__name__}")
@@ -2757,7 +2807,15 @@ def main():
     parser.add_argument('--no-llm', action='store_true')
     parser.add_argument('--force', action='store_true',
                         help='이미 성공한 카드도 재생성 (manual:true 카드는 여전히 보호)')
+    parser.add_argument('--time-budget', type=int, default=None, metavar='SEC',
+                        help='실행 전체 시간 예산(초). 초과 시 남은 날짜·재시도를 포기하고 정상 종료 '
+                             '(GitHub job 강제 취소 방지). 기본 무제한')
     args = parser.parse_args()
+    global _DEADLINE
+    if args.time_budget is not None:
+        if args.time_budget <= 0:
+            parser.error('--time-budget은 양수(초)여야 합니다')
+        _DEADLINE = time.monotonic() + args.time_budget
 
     if args.date:
         try:
@@ -2811,6 +2869,11 @@ def main():
     last_was_card = False
     for d in range(args.days):
         target = start_date + timedelta(days=d)
+        _remaining = _remaining_budget()
+        _need = 30 + (gap if last_was_card else 0)   # 카드 간 대기(gap)까지 예산에 포함
+        if d > 0 and _remaining is not None and _remaining < _need:
+            print(f"  ⏱️ 시간 예산 소진 — {target.strftime('%Y-%m-%d')}부터는 다음 실행에서 처리")
+            break
         # 수동 지정 카드 보호 — daily_<date>.json에 manual:true가 있으면 재생성하지 않는다.
         # 생성 규칙(회전·요일 슬롯)을 깨고 손수 작성한 특별 카드(예: 헌재 결정 카드)를
         # 매일 cron이 덮어쓰지 않도록 보호. cron이 다시 돌아도 그 날짜는 건너뛴다.
