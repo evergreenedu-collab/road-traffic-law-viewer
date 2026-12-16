@@ -10,14 +10,9 @@
 //   GET    /api/subscribe   (Authorization: Bearer <ADMIN_TOKEN>)
 //     → 구독자 리스트(endpoint·keys·recordId만 반환, deleteToken은 제외)
 
-import { Redis } from '@upstash/redis';
+import { redis } from '../lib/upstash.js';
 
 export const config = { runtime: 'edge' };
-
-const redis = new Redis({
-  url: process.env.KV_REST_API_URL,
-  token: process.env.KV_REST_API_TOKEN,
-});
 
 const KEY_PREFIX = 'sub:';
 
