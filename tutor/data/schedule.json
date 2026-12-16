@@ -856,15 +856,10 @@
   },
   "2026-12-04": {
     "article": "151",
-    "fallback_from_case": {
-      "first_case": {
-        "case_no": "2013도10958",
-        "source": "court"
-      },
-      "reason": "parse_failed",
-      "retry_case": null
-    },
-    "type": "article"
+    "case_no": "2013도10958",
+    "group": "road",
+    "source": "court",
+    "type": "case"
   },
   "2026-12-07": {
     "article": "164",
