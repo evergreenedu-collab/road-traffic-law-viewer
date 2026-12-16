@@ -30,10 +30,21 @@ concurrency:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 2026-12-16: 15분이 Gemini 재시도 대기(backoff 20/60/120초 + 60초 타임아웃)와 충돌해 12-04 04:15 실행이
+    # 강제 취소됨. 30분으로 늘리되, 실제 상한은 build 단계의 --time-budget(오늘 840초 + 백필 300초)이 담당.
+    timeout-minutes: 30
     steps:
       - name: 체크아웃
         uses: actions/checkout@v6
+
+      # 2026-12-16: checkout은 run이 큐에 들어간 시점의 SHA를 받는다. concurrency로 직렬화돼도 바로 앞 run이
+      # 그 사이 push한 카드를 모르면 같은 날 카드를 또 만들고 daily_index.json rebase 충돌로 push가 거부됨
+      # (12-08 복구 run 카드 유실). 시작 직후 최신 master로 맞춰 앞 run 결과를 멱등 스킵하게 한다.
+      - name: 최신 master 동기화 (큐 대기 중 앞 실행 push 반영)
+        run: |
+          git fetch --depth=1 origin master
+          git reset --hard FETCH_HEAD
+          echo "master=$(git rev-parse --short HEAD)"
 
       # update.yml(주1회 월요일)이 만들어둔 data/ 캐시를 read-only로 복원.
       # 거대 article_history_*.json(car_mgmt 169MB 등)·three_tier 다른 그룹 자료까지 환경에서 사용 가능.
@@ -84,9 +95,15 @@ jobs:
             KST_TODAY=$(TZ='Asia/Seoul' date +%Y-%m-%d)
           fi
           KST_DOW=$(TZ='Asia/Seoul' date -d "$KST_TODAY" +%u)   # 1=월 ~ 7=일
+          # 2026-12-16 심야 가드: GitHub schedule이 6~20시간 지연 발사돼 12-03 00:43 KST 실행이 '다음날' 카드를
+          # 새벽에 만들고 구독자에게 심야 푸시를 보냄. KST 00~03시 자동 실행은 통째로 스킵 (수동 date 입력은 예외).
+          KST_HOUR=$((10#$(TZ='Asia/Seoul' date +%H)))
+          SKIP=false
+          if [ -z "${{ inputs.date }}" ] && [ "$KST_HOUR" -lt 4 ]; then SKIP=true; fi
           echo "today=$KST_TODAY" >> $GITHUB_OUTPUT
           echo "dow=$KST_DOW" >> $GITHUB_OUTPUT
-          echo "KST 기준일=$KST_TODAY (요일=$KST_DOW)"
+          echo "skip=$SKIP" >> $GITHUB_OUTPUT
+          echo "KST 기준일=$KST_TODAY (요일=$KST_DOW, 현재 ${KST_HOUR}시, 심야스킵=$SKIP)"
 
       - name: 평일만 진행 (주말 스킵)
         if: steps.date.outputs.dow == '6' || steps.date.outputs.dow == '7'
@@ -97,15 +114,31 @@ jobs:
       - name: 그날 카드 1장 빌드
         # 주말 가드 — 위 '평일만 진행' 단계의 exit 0은 그 단계만 끝낼 뿐이라(교차검증 #9),
         # 주말 수동 dispatch 시 카드 없이 기본 문구 알림이 나가는 것을 단계 조건으로 차단
-        if: steps.date.outputs.dow != '6' && steps.date.outputs.dow != '7'
+        if: steps.date.outputs.dow != '6' && steps.date.outputs.dow != '7' && steps.date.outputs.skip != 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PYTHONIOENCODING: utf-8
         run: |
           cd tutor
-          python build_tutor_content.py --date ${{ steps.date.outputs.today }} --days 1
+          python build_tutor_content.py --date ${{ steps.date.outputs.today }} --days 1 --time-budget 840
+
+      # 2026-12-16 자동 백필: 발행 보류된 날은 '같은 날 다음 트리거'만 재시도해, 그날 안에 Gemini가 회복되지
+      # 않으면 영구 누락됐다(12-04·12-08). 오늘 카드를 먼저 만든 뒤 직전 13일을 훑어 파일이 없는 평일만
+      # 재생성한다 — 성공 카드·주말은 즉시 멱등 스킵이라 평시엔 LLM 호출 0회. 오늘 우선이라 전날 카드가
+      # 없어도 오늘을 먼저 만들므로 주제 연속성(화요일 하위법령이 전날 조문을 잇는 것)은 끊길 수 있다 —
+      # 미발행보다 연속성이 덜 중요하다는 트레이드오프. 13일 넘게 열린 보류 Issue는 수동 복구(date 입력) 대상.
+      - name: 최근 13일 보류 카드 백필
+        if: steps.date.outputs.dow != '6' && steps.date.outputs.dow != '7' && steps.date.outputs.skip != 'true' && inputs.date == ''
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PYTHONIOENCODING: utf-8
+        run: |
+          cd tutor
+          START=$(date -d "${{ steps.date.outputs.today }} -13 days" +%Y-%m-%d)
+          python build_tutor_content.py --date "$START" --days 13 --time-budget 300
 
       - name: daily_index.json 갱신 (달력 UI용 카드 있는 날 인덱스)
+        if: steps.date.outputs.skip != 'true'
         run: |
           python -c "
           import json, glob, re, pathlib
@@ -148,6 +181,7 @@ jobs:
 
       - name: 카드 자료 commit·push (master)
         id: card_commit
+        if: steps.date.outputs.skip != 'true'
         continue-on-error: true   # push race로 rejected돼도 알림 발송은 계속 진행
         run: |
           git config user.name 'github-actions[bot]'
@@ -159,10 +193,19 @@ jobs:
             echo "committed=false" >> $GITHUB_OUTPUT
             exit 0
           fi
-          git commit -m "data: ${{ steps.date.outputs.today }} 카드 자동 빌드"
+          # 신규 파일이 없으면 grep이 1을 반환 — set -e/pipefail에서 단계가 죽지 않도록 || true (Codex)
+          ADDED=$(git diff --cached --name-only --diff-filter=A -- 'tutor/data/daily_*.json' \
+                  | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | tr '\n' ' ' | sed 's/ $//' || true)
+          git commit -m "data: ${{ steps.date.outputs.today }} 카드 자동 빌드${ADDED:+ (신규 카드: $ADDED)}"
           echo "committed=true" >> $GITHUB_OUTPUT
-          # PR 머지·재trigger와 race 회피 — rebase 후 push, 그래도 실패하면 무시
-          git pull --rebase origin master || true
+          # PR 머지·재trigger와 race 회피 — rebase 후 push. 충돌이면 rebase를 되돌리고 push 생략
+          # (2026-12-16: 충돌 상태를 '|| true'로 삼킨 채 push해 거부되던 것 명시화)
+          if ! git pull --rebase origin master; then
+            echo "⚠️ rebase 충돌 — 되돌림. push 생략 (이번 카드는 다음 실행의 백필이 재생성)"
+            git rebase --abort || true
+            echo "pushed=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
           if git push origin master; then
             echo "pushed=true" >> $GITHUB_OUTPUT
           else
@@ -183,43 +226,63 @@ jobs:
       # 재시도가 성공하면 그 Issue를 자동 닫음. (8/25·9/23처럼 반복 차단되는 날 즉시 인지)
       # 과거 날짜 재생성(dispatch date 입력)도 포함 — 복구 실패 역시 알려야 할 실패다.
       # always(): 앞 단계가 터져도 감시는 실행 (조용한 실패 방지의 핵심 — Codex 검증 반영)
+      # 2026-12-16: 판정은 로컬 파일이 아니라 origin/master(실제 반영본) 기준 — 로컬 성공 + push 거부 상태에서
+      # Issue #118을 닫아버린 사고 방지. 오늘뿐 아니라 열린 보류 Issue의 날짜 전부를 점검해 백필 복구분도 닫는다.
       - name: 발행 보류 감시 (Issue 알림)
-        if: always() && steps.date.outputs.dow != '6' && steps.date.outputs.dow != '7' && steps.date.outputs.today != ''
+        if: always() && steps.date.outputs.dow != '6' && steps.date.outputs.dow != '7' && steps.date.outputs.today != '' && steps.date.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TODAY: ${{ steps.date.outputs.today }}
         run: |
-          STATUS=$(python - <<'EOF'
-          import json, os
+          cat > /tmp/card_status.py <<'EOF'
+          import json, sys
           try:
-              d = json.load(open(f"tutor/data/daily_{os.environ['TODAY']}.json", encoding="utf-8"))
+              d = json.load(sys.stdin)
               c = (d.get("cards") or [{}])[0]
               st = c.get("llm_status")
-              print("ok" if st in ("ok", "ok_re_paired", "ok_partial") else f"hold:{st}")
+              ok = (d.get("status") == "ok" and c.get("content_tier") != "source_only"
+                    and st in ("ok", "ok_re_paired", "ok_partial"))
+              print("ok" if ok else f"hold:{st}")
           except Exception:
               print("hold:no_card")
           EOF
-          )
-          TITLE="[카드 발행 보류] $TODAY"
-          # 닫힌 Issue 재보류 대비 — state all에서 찾고, 닫혀 있으면 reopen (중복 생성 방지)
-          read -r NUM STATE <<< "$(gh issue list --state all --search "in:title $TODAY" --json number,title,state \
-                --jq "[.[] | select(.title == \"$TITLE\")][0] | \"\(.number) \(.state)\"" 2>/dev/null || echo '')"
-          [ "$NUM" = "null" ] && NUM=""
-          if [ "$STATUS" = "ok" ]; then
-            if [ -n "$NUM" ] && [ "$STATE" = "OPEN" ]; then
-              if gh issue close "$NUM" --comment "✅ 재시도에서 카드 정상 발행 — 자동 종료"; then
-                echo "보류 Issue #$NUM 자동 닫음"
+          # fetch의 확실한 결과는 FETCH_HEAD (origin/master 참조 갱신은 보장되지 않음 — Codex)
+          if ! git fetch --depth=1 origin master; then
+            echo "⚠️ origin/master 조회 실패 — 원격 반영 여부를 알 수 없어 Issue 판정 보류 (닫지 않음)"
+            exit 0
+          fi
+          remote_status() { git show "FETCH_HEAD:tutor/data/daily_$1.json" 2>/dev/null | python /tmp/card_status.py; }
+
+          OPEN_DATES=$(gh issue list --state open --limit 100 --search "카드 발행 보류 in:title" --json title \
+                --jq '.[].title | ltrimstr("[카드 발행 보류] ")' 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || true)
+          for D in $(printf '%s\n%s\n' "$TODAY" "$OPEN_DATES" | sort -u); do
+            [ -z "$D" ] && continue
+            STATUS=$(remote_status "$D")
+            TITLE="[카드 발행 보류] $D"
+            # 닫힌 Issue 재보류 대비 — state all에서 찾고, 닫혀 있으면 reopen (중복 생성 방지)
+            read -r NUM STATE <<< "$(gh issue list --state all --limit 100 --search "in:title $D" --json number,title,state \
+                  --jq "[.[] | select(.title == \"$TITLE\")][0] | \"\(.number) \(.state)\"" 2>/dev/null || echo '')"
+            [ "$NUM" = "null" ] && NUM=""
+            if [ "$STATUS" = "ok" ]; then
+              if [ -n "$NUM" ] && [ "$STATE" = "OPEN" ]; then
+                if gh issue close "$NUM" --comment "✅ 카드 정상 발행 확인(origin/master) — 자동 종료"; then
+                  echo "보류 Issue #$NUM 자동 닫음 ($D)"
+                else
+                  echo "⚠️ Issue 닫기 실패 (#$NUM) — 수동 확인"
+                fi
               else
-                echo "⚠️ Issue 닫기 실패 (#$NUM) — 수동 확인"
+                echo "$D 카드 정상 — 알림 불필요"
               fi
-            else
-              echo "카드 정상 — 알림 불필요"
+              continue
             fi
-          else
+            if [ "$D" != "$TODAY" ]; then
+              echo "$D 아직 보류 — Issue #$NUM 유지 (과거 날짜는 댓글 생략)"
+              continue
+            fi
             BODY="$TODAY 카드가 발행 보류 상태입니다 (사유: ${STATUS#hold:}).
           - AI 해설 생성 실패 시 발행하지 않는 정책(2026-10-10)에 따라 저장·알림이 생략됐습니다.
-          - 같은 날 다음 트리거가 자동 재시도합니다. 이 Issue가 닫히지 않고 남아 있으면 그날 재시도도 실패한 것입니다.
-          - 수동 재시도: Actions → '매일 카드 + 푸시 알림' → Run workflow (date=$TODAY)"
+          - 같은 날 다음 트리거(09:00 KST)와 이후 평일 실행의 '최근 13일 백필'이 자동 재시도합니다. 성공하면 이 Issue는 자동으로 닫힙니다.
+          - 13일이 지나도 열려 있으면 수동 복구: Actions → '매일 카드 + 푸시 알림' → Run workflow (date=$TODAY)"
             if [ -n "$NUM" ]; then
               [ "$STATE" != "OPEN" ] && gh issue reopen "$NUM" 2>/dev/null
               if gh issue comment "$NUM" --body "재시도 실패 (사유: ${STATUS#hold:}, $(TZ=Asia/Seoul date '+%H:%M'))"; then
@@ -234,11 +297,11 @@ jobs:
                 echo "⚠️ Issue 생성 실패 — gh 권한·네트워크 확인"
               fi
             fi
-          fi
+          done
 
       - name: 푸시 알림 발송 (Phase 5 — 다중 사용자)
         # 과거 날짜 재생성(inputs.date)은 알림 발송 안 함 — 당일 자동 실행만 발송
-        if: steps.date.outputs.dow != '6' && steps.date.outputs.dow != '7' && inputs.date == ''
+        if: steps.date.outputs.dow != '6' && steps.date.outputs.dow != '7' && inputs.date == '' && steps.date.outputs.skip != 'true'
         env:
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
