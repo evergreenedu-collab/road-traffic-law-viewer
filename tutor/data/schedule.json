@@ -933,5 +933,12 @@
     "article": "5의11",
     "group": "tkga",
     "type": "article"
+  },
+  "2026-12-18": {
+    "article": "148",
+    "case_no": "2013도15885",
+    "group": "road",
+    "source": "court",
+    "type": "case"
   }
 }
