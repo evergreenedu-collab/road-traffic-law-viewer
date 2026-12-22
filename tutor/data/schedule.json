@@ -965,5 +965,10 @@
     ],
     "topic_id": "dui_measurement",
     "type": "sub_laws"
+  },
+  "2026-12-23": {
+    "article": "43",
+    "group": "road",
+    "type": "article"
   }
 }
