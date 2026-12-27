@@ -982,5 +982,10 @@
     "group": "road",
     "source": "court",
     "type": "case"
+  },
+  "2026-12-28": {
+    "article": "94",
+    "group": "road",
+    "type": "article"
   }
 }
